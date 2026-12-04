@@ -1,73 +1,112 @@
 # Key Listener
 
-A lightweight, system-level daemon written in C that listens to keyboard events directly from `/dev/input` and triggers custom shell scripts or commands based on mapped key codes. This is particularly useful for enabling custom keyboard shortcuts on Linux systems, running quietly as a background service.
+A small daemon in C that reads keyboard events straight from `/dev/input` and runs
+commands for global shortcuts. It works under any Wayland compositor, on the TTY,
+and even when the compositor's own keybinds aren't available.
 
 ## Features
 
-- Non-intrusive background execution via `systemd`.
-- Trigger scripts or commands from raw Linux event streams (e.g., `/dev/input/event4`).
-- Simple configuration file for mapping key codes to respective scripts.
-- Includes a utility to check your keyboard's key codes.
+- Key combinations: `SUPER+SHIFT+S`, `CTRL+ALT+T`, `PRINT`, `F5`, or raw keycodes (`99`).
+- Listens on every keyboard and handles hotplugged ones (USB, Bluetooth).
+- Reloads the config as soon as you save it, so no restart is needed.
+- Commands run in the background as your user, never as root, and get
+  `WAYLAND_DISPLAY`, `HYPRLAND_INSTANCE_SIGNATURE`, `DBUS_SESSION_BUS_ADDRESS`
+  and `DISPLAY` filled in automatically.
+- `--add` creates a shortcut by pressing it, and `--record` shows key names.
 
-## Project Structure
+## Install
 
-- `src/`: Contains the C source code for the key listener and utility tools.
-- `config/`: Contains the configuration file `shortcuts.txt` for mapping key presses to scripts.
-- `install/`: Contains systemd service definitions and an installation script.
-
-## Configuration
-
-Keyboard shortcuts are mapped in the `~/.config/key_listener/shortcuts.txt` file. 
-
-The format for each shortcut is:
-```text
-<keycode>:<absolute_path_to_script>
-```
-
-**Example:**
-```text
-99:/home/lazaro/.scripts/printscreen.sh
-110:/home/lazaro/.scripts/lockscreen.sh
-```
-
-**Note:** The daemon parses the configuration file path relative to a specific user's system directory (e.g., `~/.config/key_listener/shortcuts.txt`). Because the daemon is run as `root` via `systemd`, environment variables like `$USER` will resolve to `root`. Therefore, **you must manually configure the `USER` variable inside `src/main.c`** with your actual username (e.g. `char* USER = "lazaro";`) before compiling to ensure it successfully resolves to your home directory.
-
-Additionally, the input event file is hardcoded to `/dev/input/event4` in `src/key_listener.c`. You may need to change this depending on your active keyboard input device.
-
-## Finding Key Codes
-
-If you don't know the key code for the key you want to map, you can use the included `check_keys.c` utility. 
-
-You can manually compile and run it to observe key codes directly from your `/dev/input` stream:
-```bash
-gcc -o check_keys src/check_keys.c
-sudo ./check_keys
-```
-*Note: Make sure to verify that the target event stream in `check_keys.c` matches your system's keyboard stream before running.*
-
-## Installation
-
-An installation script is provided which will automatically compile the main program and set it up as a `systemd` service to run upon startup.
-
-To install:
-1. Make sure you have `gcc` installed.
-2. Ensure `install.sh` has execute permissions.
-3. Run the installation script:
+Needs `gcc` and `make`. Run as your normal user (it uses sudo where needed):
 
 ```bash
-cd /home/lazaro/key_listener
 sh install/install.sh
 ```
 
-This will:
-1. Compile the key listener and place the binary at `/usr/bin/key_listener`.
-2. Copy the `key-listener.service` file to `/etc/systemd/system/`.
-3. Enable and start the systemd service.
+This builds `build/key_listener`, installs it to `/usr/local/bin`, creates
+`~/.config/key_listener/shortcuts.txt` if missing, and installs and starts
+`key-listener.service` running as your user (with the `input` group granted only
+to the service).
 
-## Managing the Service
+## Creating shortcuts
 
-Once installed, the process runs as a root systemd service. You can manage it using standard `systemctl` commands:
+The easiest way is to let it record the keys:
 
-- **Check status:** `sudo systemctl status key-listener.service`
-- **Stop the service:** `sudo systemctl stop key-listener.service`
-- **Restart the service:** `sudo systemctl restart key-listener.service` (Useful after updating `shortcuts.txt` or recompiling).
+```bash
+sudo key_listener --add '~/.scripts/printscreen.sh'
+# Press the shortcut for: ~/.scripts/printscreen.sh
+# Added to /home/you/.config/key_listener/shortcuts.txt:
+#   SUPER+SHIFT+S: ~/.scripts/printscreen.sh
+```
+
+While recording, the keyboard is captured so the combination doesn't also trigger
+your compositor's binds. Press CTRL+C to cancel.
+
+You can also edit `~/.config/key_listener/shortcuts.txt` directly:
+
+```text
+# KEYS: command
+PRINT:          ~/.scripts/printscreen.sh
+SUPER+SHIFT+L:  ~/.scripts/lockscreen.sh
+CTRL+ALT+T:     kitty
+XF86AUDIOMUTE:  wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
+99:             notify-send "raw keycodes still work"
+```
+
+- Everything after the first `:` is run with `/bin/sh -c`, so arguments, pipes and `~` work.
+- Modifiers are SUPER, CTRL, ALT and SHIFT, and they match either the left or right key.
+  The match is exact: `CTRL+S` does not fire while Shift is also held.
+- Key names come from `linux/input-event-codes.h` without the `KEY_` prefix and are
+  case-insensitive. Run `sudo key_listener --record` and press keys to see their names.
+
+### Hardware keys and switches
+
+Brightness, volume, media and other laptop keys work like any other key, and so do
+switches such as the lid:
+
+```text
+repeat BRIGHTNESSUP:   brightnessctl -e4 -n2 set 5%+
+repeat BRIGHTNESSDOWN: brightnessctl -e4 -n2 set 5%-
+repeat VOLUMEUP:       wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+
+MICMUTE:               wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle
+LID_CLOSE:             ~/.scripts/lockscreen.sh
+LID_OPEN:              notify-send "welcome back"
+SW_TABLET_MODE_ON:     notify-send "tablet mode"
+```
+
+- `repeat` keeps running the command while the key is held (after 400 ms, every
+  80 ms). The daemon does this itself, because hotkey devices like the laptop's
+  "Video Bus" don't auto-repeat.
+- Switches are written `SW_<NAME>_ON` / `SW_<NAME>_OFF`; `LID_CLOSE` / `LID_OPEN` are
+  aliases for the lid. They can't take modifiers.
+- systemd-logind still handles the lid and the power button itself (by default the lid
+  suspends and the power button powers off). Shortcuts run in addition to that.
+  Change `HandleLidSwitch=` / `HandlePowerKey=` in `/etc/systemd/logind.conf` if you
+  want key_listener to be the only thing reacting.
+- Brightness needs `brightnessctl` and `install/90-backlight.rules`, which lets the
+  service's `video` group write the backlight. `install.sh` sets up both.
+
+Check the file for mistakes:
+
+```bash
+key_listener --check
+```
+
+(`sudo` is only needed for `--add`, `--record` and `--list-devices` because they read
+`/dev/input`. To skip it, add yourself to the input group: `sudo usermod -aG input $USER`.
+Note that this lets any program you run read your keystrokes.)
+
+## Managing the service
+
+```bash
+systemctl status key-listener          # status
+journalctl -u key-listener -f          # see which shortcuts fire and any config errors
+sudo systemctl restart key-listener    # after reinstalling
+```
+
+## Options
+
+```text
+key_listener [-c FILE] [-d DEVICE]...   run the daemon
+  -c, --config FILE   config file (default ~/.config/key_listener/shortcuts.txt)
+  -d, --device PATH   only listen on PATH, e.g. /dev/input/by-path/...-event-kbd
+```

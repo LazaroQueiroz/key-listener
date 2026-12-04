@@ -1,8 +1,19 @@
 [Unit]
-Description=Key listener to enable keyboard shortcuts
+Description=Key listener for global keyboard shortcuts
+After=systemd-user-sessions.service
+
 [Service]
-ExecStart=/usr/bin/key_listener
+ExecStart=/usr/local/bin/key_listener
+# Run as you, not root: shortcut commands then run with your permissions.
+# input (read /dev/input) and video (set brightness, see 90-backlight.rules)
+# are granted to this service only.
+User=@USER@
+SupplementaryGroups=input video
 Restart=on-failure
-User=root
+RestartSec=2
+ExecReload=/bin/kill -HUP $MAINPID
+# No NoNewPrivileges=: screen lockers authenticate through the setuid
+# unix_chkpwd helper, which it would block.
+
 [Install]
 WantedBy=graphical.target
